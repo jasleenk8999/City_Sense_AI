@@ -1,0 +1,192 @@
+require('dotenv').config();
+const { spawn } = require('child_process');
+const express = require('express');
+const cors = require('cors');
+const mongoose = require('mongoose');
+const { GoogleGenerativeAI } = require("@google/generative-ai");
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// Initialize Gemini
+const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
+
+app.use(cors());
+app.use(express.json({ limit: '10mb' })); 
+
+// ================= 1. MONGODB CONNECTION =================
+mongoose.connect(process.env.MONGO_URI)
+  .then(() => console.log("☁️ Connected to MongoDB Atlas Cloud Database!"))
+  .catch(err => console.error("MongoDB Connection Error:", err));
+
+// ================= 2. DATABASE SCHEMA =================
+const detectionSchema = new mongoose.Schema({
+    type: String,
+    severity: String,
+    lat: Number,
+    lng: Number,
+    status: { type: String, default: 'Open' },
+    detection_count: { type: Number, default: 1 },
+    timestamp: { type: Date, default: Date.now },
+    image_url: String,
+    confidence: Number
+});
+
+// VERY IMPORTANT FOR REACT: MongoDB uses '_id', but your React app looks for 'id'. 
+// This cleanly maps the database ID to match what your frontend expects.
+detectionSchema.set('toJSON', {
+    virtuals: true,
+    transform: (doc, ret) => {
+        ret.id = ret._id;
+        delete ret._id;
+        delete ret.__v;
+    }
+});
+
+const Detection = mongoose.model('Detection', detectionSchema);
+
+// Helper: Haversine distance formula (returns distance in meters)
+const getDistance = (lat1, lon1, lat2, lon2) => {
+    const R = 6371000; 
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLon = (lon2 - lon1) * Math.PI / 180;
+    const a = 
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return R * c;
+};
+
+// ================= 3. API ROUTES =================
+
+// GET: Fetch All Detections
+app.get('/api/detections', async (req, res) => {
+    try {
+        // Fetch from MongoDB, sort newest first, limit to keep map fast
+        const data = await Detection.find().sort({ timestamp: -1 }).limit(100);
+        res.json(data);
+    } catch (err) {
+        console.error("Fetch error:", err);
+        res.status(500).json({ error: "Failed to fetch from Database" });
+    }
+});
+
+// POST: Receive Live Data from Python (Intelligent Clustering)
+app.post('/api/detections', async (req, res) => {
+    const { type, lat, lng, severity, image_url, client_timestamp, confidence } = req.body;
+    const detectionTime = client_timestamp || new Date();
+    
+    console.log(`📸 Received: ${type} (${severity}) at lat: ${lat}, lng: ${lng}`);
+
+    try {
+        // Find active issues for clustering
+        const activeIssues = await Detection.find({ status: { $ne: 'Resolved' } });
+        
+        let clusteredIssue = null;
+        if (lat && lng) {
+            clusteredIssue = activeIssues.find(d => 
+                d.type.toLowerCase() === type.toLowerCase() && 
+                getDistance(d.lat, d.lng, parseFloat(lat), parseFloat(lng)) <= 10
+            );
+        }
+
+        if (clusteredIssue) {
+            let newCount = (clusteredIssue.detection_count || 1) + 1;
+            let newSeverity = clusteredIssue.severity;
+            
+            // Dynamic Severity Upgrades
+            if (newCount >= 10) newSeverity = 'Critical';
+            else if (newCount >= 3) newSeverity = 'High';
+
+            // Update in MongoDB
+            await Detection.findByIdAndUpdate(clusteredIssue._id, {
+                detection_count: newCount,
+                severity: newSeverity,
+                timestamp: detectionTime,
+                image_url: image_url || clusteredIssue.image_url
+            });
+            
+            console.log(`♻️ [Clustered DB] Incremented sightings for ${type} to ${newCount}. New Severity: ${newSeverity}`);
+            res.json({ success: true, id: clusteredIssue._id, clustered: true });
+
+        } else {
+            // Create brand new record in MongoDB
+            const newIssue = new Detection({
+                type,
+                severity: severity || 'Medium',
+                lat: parseFloat(lat),
+                lng: parseFloat(lng),
+                status: 'Open',
+                detection_count: 1,
+                timestamp: detectionTime,
+                image_url: image_url || 'https://via.placeholder.com/150?text=Live+Detection',
+                confidence: confidence || 1.0
+            });
+
+            const savedIssue = await newIssue.save();
+            console.log(`🆕 [New Issue DB] Created ${newIssue.type} with severity ${newIssue.severity}`);
+            res.json({ success: true, id: savedIssue._id, clustered: false });
+        }
+    } catch (err) {
+        console.error("DB Write Error:", err);
+        res.status(500).json({ error: "Failed to write to Database" });
+    }
+});
+
+// PATCH: Mark Issue as Resolved
+app.patch('/api/detections/:id/resolve', async (req, res) => {
+    const { id } = req.params;
+    
+    try {
+        await Detection.findByIdAndUpdate(id, { 
+            status: 'Resolved', 
+            severity: 'Low' 
+        });
+        
+        console.log(`✅ Issue ${id} marked as RESOLVED in Database.`);
+        res.json({ success: true });
+    } catch (err) {
+        console.error("Resolve Error:", err);
+        res.status(500).json({ error: "Failed to resolve issue" });
+    }
+});
+
+// POST: Generate Gemini Report
+app.post('/api/generate-report', async (req, res) => {
+    try {
+        // Fetch only active issues for the AI to analyze
+        const activeIssues = await Detection.find({ status: { $ne: 'Resolved' } }).limit(15);
+        
+        console.log("🤖 Generating report for", activeIssues.length, "active issues...");
+
+        const prompt = `
+            Act as a Senior City Engineer. 
+            Analyze this raw detection data of active city issues: ${JSON.stringify(activeIssues)}.
+            1. Identify the most critical risk area based on coordinates and severity.
+            2. Write a 3-bullet action plan for the maintenance team.
+            3. Keep it professional and urgent.
+        `;
+
+        const result = await model.generateContent(prompt);
+        res.json({ report: result.response.text() });
+    } catch (error) {
+        console.error("Gemini Error:", error);
+        res.status(500).json({ error: "AI Service Unavailable" });
+    }
+});
+
+const server = app.listen(PORT, () => {
+    console.log(`🚀 CitySense Backend running on port ${PORT}`);
+    
+    // Spawn the Python streamer
+    const pythonProcess = spawn('python', ['stream_camera.py']);
+
+    pythonProcess.stdout.on('data', (data) => {
+        console.log(`[Python Streamer]: ${data}`);
+    });
+
+    pythonProcess.stderr.on('data', (data) => {
+        console.error(`[Python Streamer Error]: ${data}`);
+    });
+});
